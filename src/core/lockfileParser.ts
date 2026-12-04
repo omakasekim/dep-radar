@@ -17,9 +17,86 @@ interface RawPkg {
   hasInstallScript: boolean;
   depNames: string[];
   depSpecs?: Record<string, string>;
+  /** Exact dependency ids when the lockfile resolves them (package-lock node_modules paths). */
+  depIds?: string[];
 }
 
+/** Lockfiles without per-package license data must not be reported as any specific license. */
+const LICENSE_NOT_RECORDED = 'UNKNOWN';
+
+const TIER_RANK: Record<LicenseTier, number> = {
+  permissive: 0,
+  'weak-copyleft': 1,
+  unknown: 2,
+  'strong-copyleft': 3,
+};
+
+/** Splits an SPDX expression on a top-level operator (outside parentheses). */
+function splitTopLevel(expr: string, op: 'OR' | 'AND'): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  const re = new RegExp(`\\s+${op}\\s+`, 'iy');
+  for (let i = 0; i < expr.length; i++) {
+    const c = expr[i];
+    if (c === '(') depth++;
+    else if (c === ')') depth--;
+    else if (depth === 0 && /\s/.test(c)) {
+      re.lastIndex = i;
+      const m = re.exec(expr);
+      if (m) {
+        parts.push(expr.slice(start, i));
+        start = i + m[0].length;
+        i = start - 1;
+      }
+    }
+  }
+  parts.push(expr.slice(start));
+  return parts.map((p) => p.trim()).filter(Boolean);
+}
+
+function stripOuterParens(expr: string): string {
+  let e = expr.trim();
+  while (e.startsWith('(') && e.endsWith(')')) {
+    let depth = 0;
+    let wrapsWhole = true;
+    for (let i = 0; i < e.length; i++) {
+      if (e[i] === '(') depth++;
+      else if (e[i] === ')') depth--;
+      if (depth === 0 && i < e.length - 1) {
+        wrapsWhole = false;
+        break;
+      }
+    }
+    if (!wrapsWhole) break;
+    e = e.slice(1, -1).trim();
+  }
+  return e;
+}
+
+/**
+ * Classifies an SPDX license expression. For `A OR B` the licensee may pick either
+ * license, so the least restrictive tier wins; for `A AND B` both apply, so the most
+ * restrictive tier wins (an unknown license ranks between weak and strong copyleft).
+ */
 export function classifyLicenseTier(license: string): LicenseTier {
+  const expr = stripOuterParens(license);
+  const alternatives = splitTopLevel(expr, 'OR');
+  if (alternatives.length > 1) {
+    return alternatives
+      .map((a) => classifyLicenseTier(a))
+      .reduce((best, t) => (TIER_RANK[t] < TIER_RANK[best] ? t : best));
+  }
+  const required = splitTopLevel(expr, 'AND');
+  if (required.length > 1) {
+    return required
+      .map((a) => classifyLicenseTier(a))
+      .reduce((worst, t) => (TIER_RANK[t] > TIER_RANK[worst] ? t : worst));
+  }
+  return classifySingleLicense(expr);
+}
+
+function classifySingleLicense(license: string): LicenseTier {
   const l = license.trim().toUpperCase();
   if (!l || l === 'UNKNOWN' || l === 'UNLICENSED' || l === 'PROPRIETARY') return 'unknown';
   if (/(AGPL|GPL-?2|GPL-?3|GPLV)/.test(l) && !/LGPL/.test(l)) return 'strong-copyleft';
@@ -50,21 +127,23 @@ export function inferCapabilities(name: string, hasInstallScript: boolean, depNa
   return Array.from(flags);
 }
 
+interface PackageLockEntry {
+  name?: string;
+  version?: string;
+  license?: string;
+  resolved?: string;
+  link?: boolean;
+  hasInstallScript?: boolean;
+  dependencies?: Record<string, string>;
+  devDependencies?: Record<string, string>;
+  optionalDependencies?: Record<string, string>;
+}
+
 function parsePackageLockJson(text: string): { projectName: string; packages: RawPkg[]; rootDeps: string[] } {
   const data = JSON.parse(text) as {
     name?: string;
     dependencies?: Record<string, { version?: string; requires?: Record<string, string>; dependencies?: unknown }>;
-    packages?: Record<
-      string,
-      {
-        version?: string;
-        license?: string;
-        hasInstallScript?: boolean;
-        dependencies?: Record<string, string>;
-        devDependencies?: Record<string, string>;
-        optionalDependencies?: Record<string, string>;
-      }
-    >;
+    packages?: Record<string, PackageLockEntry>;
   };
 
   const projectName = data.name || 'npm-workspace';
@@ -80,26 +159,66 @@ function parsePackageLockJson(text: string): { projectName: string; packages: Ra
     ]);
     rootDeps.push(...directSet);
 
-    const byKey = new Map<string, RawPkg>();
-    for (const [pkgPath, meta] of Object.entries(data.packages)) {
-      if (pkgPath === '' || !meta.version) continue;
+    const packages = data.packages as Record<string, PackageLockEntry>;
+    // Workspace packages appear twice: "node_modules/<name>" (link) and "<dir>" (the real entry).
+    const linkNameByTarget = new Map<string, string>();
+    for (const [pkgPath, meta] of Object.entries(packages)) {
+      if (meta.link && typeof meta.resolved === 'string') {
+        linkNameByTarget.set(meta.resolved, pkgPath.slice(pkgPath.lastIndexOf('node_modules/') + 'node_modules/'.length));
+      }
+    }
+    const nameForPath = (pkgPath: string, meta: PackageLockEntry): string => {
+      if (typeof meta.name === 'string' && meta.name) return meta.name;
+      const linked = linkNameByTarget.get(pkgPath);
+      if (linked) return linked;
       const nmIdx = pkgPath.lastIndexOf('node_modules/');
-      const name = nmIdx >= 0 ? pkgPath.slice(nmIdx + 'node_modules/'.length) : pkgPath;
+      return nmIdx >= 0 ? pkgPath.slice(nmIdx + 'node_modules/'.length) : pkgPath;
+    };
+    const idByPath = new Map<string, string>();
+    for (const [pkgPath, meta] of Object.entries(packages)) {
+      if (pkgPath !== '' && meta.version) idByPath.set(pkgPath, `${nameForPath(pkgPath, meta)}@${meta.version}`);
+    }
+    for (const [pkgPath, meta] of Object.entries(packages)) {
+      if (meta.link && typeof meta.resolved === 'string' && idByPath.has(meta.resolved)) {
+        idByPath.set(pkgPath, idByPath.get(meta.resolved)!);
+      }
+    }
+    // npm's lookup: <pkg>/node_modules/<dep>, then each ancestor's node_modules, then the root.
+    const resolveDep = (fromPath: string, dep: string): string | undefined => {
+      let base = fromPath;
+      for (;;) {
+        const candidate = base ? `${base}/node_modules/${dep}` : `node_modules/${dep}`;
+        const hit = idByPath.get(candidate);
+        if (hit) return hit;
+        if (!base) return undefined;
+        const idx = base.lastIndexOf('/node_modules/');
+        base = idx >= 0 ? base.slice(0, idx) : '';
+      }
+    };
+
+    const byKey = new Map<string, RawPkg>();
+    for (const [pkgPath, meta] of Object.entries(packages)) {
+      if (pkgPath === '' || !meta.version) continue;
+      const name = nameForPath(pkgPath, meta);
       const isTopLevel = pkgPath === `node_modules/${name}`;
       const depSpecs: Record<string, string> = {
         ...(meta.optionalDependencies ?? {}),
         ...(meta.dependencies ?? {}),
       };
       const depNames = Object.keys(depSpecs);
+      const depIds = depNames
+        .map((d) => resolveDep(pkgPath, d))
+        .filter((id): id is string => Boolean(id));
       const item: RawPkg = {
         id: `${name}@${meta.version}`,
         name,
         version: meta.version,
-        direct: isTopLevel && directSet.has(name),
-        license: meta.license ?? 'UNKNOWN',
+        direct: (isTopLevel || linkNameByTarget.has(pkgPath)) && directSet.has(name),
+        license: meta.license ?? LICENSE_NOT_RECORDED,
         hasInstallScript: Boolean(meta.hasInstallScript),
         depNames,
         depSpecs,
+        depIds,
       };
       // Prefer unique name@version; merge depNames cleanly
       const existing = byKey.get(item.id);
@@ -108,6 +227,9 @@ function parsePackageLockJson(text: string): { projectName: string; packages: Ra
         existing.hasInstallScript = existing.hasInstallScript || item.hasInstallScript;
         for (const d of item.depNames) {
           if (!existing.depNames.includes(d)) existing.depNames.push(d);
+        }
+        for (const d of item.depIds ?? []) {
+          if (!existing.depIds?.includes(d)) (existing.depIds ??= []).push(d);
         }
       } else {
         byKey.set(item.id, item);
@@ -125,7 +247,7 @@ function parsePackageLockJson(text: string): { projectName: string; packages: Ra
           name,
           version: ver,
           direct: isTop,
-          license: 'MIT',
+          license: LICENSE_NOT_RECORDED,
           hasInstallScript: false,
           depNames,
         });
@@ -191,7 +313,7 @@ function parsePnpmLockYaml(text: string): { projectName: string; packages: RawPk
             name,
             version,
             direct: directSet.has(name),
-            license: 'MIT',
+            license: LICENSE_NOT_RECORDED,
             hasInstallScript: false,
             depNames: [],
           };
@@ -272,7 +394,7 @@ function parseTomlLockfile(text: string, ecosystem: 'cargo' | 'uv'): { projectNa
       name,
       version,
       direct: false,
-      license: licMatch?.[1] ?? (ecosystem === 'cargo' ? 'MIT OR Apache-2.0' : 'MIT'),
+      license: licMatch?.[1] ?? LICENSE_NOT_RECORDED,
       hasInstallScript: /^build\s*=|sdist\s*=/.test(block) && name.endsWith('-sys'),
       depNames,
     });
@@ -336,6 +458,22 @@ export function analyzeLockfile(text: string, filename = ''): DepGraph {
 
   for (const p of parsed.packages) {
     const targets: string[] = [];
+    if (p.depIds) {
+      for (const targetId of p.depIds) {
+        if (targetId === p.id || !byId.has(targetId) || targets.includes(targetId)) continue;
+        targets.push(targetId);
+        const ek = `${p.id}->${targetId}`;
+        if (!edgeKeys.has(ek)) {
+          edgeKeys.add(ek);
+          edges.push({ id: ek, source: p.id, target: targetId });
+          const rev = revAdj.get(targetId) ?? [];
+          rev.push(p.id);
+          revAdj.set(targetId, rev);
+        }
+      }
+      adj.set(p.id, targets);
+      continue;
+    }
     for (const dName of p.depNames) {
       const candidates = byName.get(dName);
       if (!candidates || candidates.length === 0) continue;
