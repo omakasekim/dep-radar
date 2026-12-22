@@ -8,6 +8,8 @@
 
 ## Quickstart
 
+Requires Node.js 22.12 or newer.
+
 ```bash
 npm install
 npm run dev                  # Open interactive gravity-well visualizer
@@ -17,11 +19,16 @@ npx dep-radar --cargo        # Inspect built-in Cargo.lock risk report via CLI
 
 ## Features
 
-- **4 Real Lockfile Parsers:** Drop or paste `package-lock.json`, `pnpm-lock.yaml`, `Cargo.lock`, or `uv.lock` (plus 3 built-in workspace samples).
+- **4 Real Lockfile Parsers:** Drop or paste `package-lock.json`, `pnpm-lock.yaml`, `Cargo.lock`, or `uv.lock` (plus 4 built-in workspace samples). Unreadable or empty input shows an error banner and keeps the current graph.
 - **Gravity-Well Force Graph:** Node size scales with transitive subtree weight; color encodes license/capability risk (`install-script`, `network`, `filesystem`, `child-process`, `native-code`).
 - **License Tiers from Real Data:** Licenses come from the `license` field of `package-lock.json` v2/v3 entries, classified as SPDX expressions (`A OR B` takes the most permissive option, `A AND B` the most restrictive). `Cargo.lock`, `uv.lock`, `pnpm-lock.yaml` and v1 `package-lock.json` do not record licenses, so their packages show as `UNKNOWN` (scored as unknown-license risk) rather than an assumed license.
 - **npm Resolution:** `package-lock.json` dependencies are linked to the copy npm actually resolves (nearest `node_modules`), so duplicate versions and workspace packages get the right edges.
+- **Cargo & uv Resolution:** Versioned references (`"rand 0.8.5"` in `Cargo.lock`, `{ name = "numpy", version = "2.1.0" }` in `uv.lock`) link to that exact version, so crates and wheels present in several versions get the right edges. The uv project at `source = { virtual = "." }` (or `editable`) is the root; its dependencies and the other workspace members are the direct packages.
 - **Why Is This Here? & Removal Impact:** Click any package to trace shortest upstream chains from direct dependencies and simulate how many exclusive subtrees vanish if removed.
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md).
 
 ## Verify
 

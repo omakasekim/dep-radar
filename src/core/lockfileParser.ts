@@ -139,27 +139,57 @@ interface PackageLockEntry {
   optionalDependencies?: Record<string, string>;
 }
 
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+/** A name -> version-range map; non-string ranges become empty so names still resolve. */
+function specMap(v: unknown): Record<string, string> | undefined {
+  if (!isRecord(v)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, spec] of Object.entries(v)) out[k] = typeof spec === 'string' ? spec : '';
+  return out;
+}
+
 function parsePackageLockJson(text: string): { projectName: string; packages: RawPkg[]; rootDeps: string[] } {
-  const data = JSON.parse(text) as {
+  const parsedJson: unknown = JSON.parse(text);
+  if (!isRecord(parsedJson)) throw new Error('Not a package-lock.json lockfile: expected a JSON object');
+  const data = parsedJson as {
     name?: string;
     dependencies?: Record<string, { version?: string; requires?: Record<string, string>; dependencies?: unknown }>;
     packages?: Record<string, PackageLockEntry>;
   };
 
-  const projectName = data.name || 'npm-workspace';
+  const projectName = typeof data.name === 'string' && data.name ? data.name : 'npm-workspace';
   const rawList: RawPkg[] = [];
   const rootDeps: string[] = [];
 
   if (data.packages && typeof data.packages === 'object') {
-    const rootEntry = data.packages[''] ?? {};
-    const directSet = new Set([
-      ...Object.keys(rootEntry.dependencies ?? {}),
-      ...Object.keys(rootEntry.devDependencies ?? {}),
-      ...Object.keys(rootEntry.optionalDependencies ?? {}),
-    ]);
+    const rootEntry = data.packages[''];
+    const directSet = new Set(
+      isRecord(rootEntry)
+        ? [rootEntry.dependencies, rootEntry.devDependencies, rootEntry.optionalDependencies].flatMap((m) => Object.keys(specMap(m) ?? {}))
+        : [],
+    );
     rootDeps.push(...directSet);
 
-    const packages = data.packages as Record<string, PackageLockEntry>;
+    // Keep only well-formed entries so hostile or truncated files cannot produce broken nodes.
+    const packages: Record<string, PackageLockEntry> = {};
+    for (const [pkgPath, meta] of Object.entries(data.packages as Record<string, unknown>)) {
+      if (!isRecord(meta)) continue;
+      if (pkgPath !== '' && meta.link !== true && (typeof meta.version !== 'string' || !meta.version)) continue;
+      packages[pkgPath] = {
+        name: typeof meta.name === 'string' ? meta.name : undefined,
+        version: typeof meta.version === 'string' ? meta.version : undefined,
+        license: typeof meta.license === 'string' ? meta.license : undefined,
+        resolved: typeof meta.resolved === 'string' ? meta.resolved : undefined,
+        link: meta.link === true,
+        hasInstallScript: meta.hasInstallScript === true,
+        dependencies: specMap(meta.dependencies),
+        devDependencies: specMap(meta.devDependencies),
+        optionalDependencies: specMap(meta.optionalDependencies),
+      };
+    }
     // Workspace packages appear twice: "node_modules/<name>" (link) and "<dir>" (the real entry).
     const linkNameByTarget = new Map<string, string>();
     for (const [pkgPath, meta] of Object.entries(packages)) {
@@ -239,8 +269,9 @@ function parsePackageLockJson(text: string): { projectName: string; packages: Ra
   } else if (data.dependencies && typeof data.dependencies === 'object') {
     const walkV1 = (deps: typeof data.dependencies, isTop: boolean) => {
       for (const [name, meta] of Object.entries(deps ?? {})) {
-        const ver = meta.version ?? '0.0.0';
-        const depNames = Object.keys(meta.requires ?? {});
+        if (!isRecord(meta)) continue;
+        const ver = typeof meta.version === 'string' && meta.version ? meta.version : '0.0.0';
+        const depNames = Object.keys(specMap(meta.requires) ?? {});
         if (isTop) rootDeps.push(name);
         rawList.push({
           id: `${name}@${ver}`,
@@ -354,60 +385,123 @@ function parsePnpmLockYaml(text: string): { projectName: string; packages: RawPk
   return { projectName: 'pnpm-workspace', packages: Array.from(byId.values()), rootDeps: Array.from(directSet) };
 }
 
-function parseTomlLockfile(text: string, ecosystem: 'cargo' | 'uv'): { projectName: string; packages: RawPkg[]; rootDeps: string[] } {
-  const blocks = text.split(/^\[\[package\]\]/m).slice(1);
-  const rawList: RawPkg[] = [];
-  let rootPkgName = ecosystem === 'cargo' ? 'cargo-workspace' : 'uv-workspace';
-  let rootDeps: string[] = [];
+interface DepRef {
+  name: string;
+  version?: string;
+}
 
-  for (const block of blocks) {
+/** Returns the body of the top-level `dependencies = [ ... ]` array, skipping brackets nested inside it. */
+function extractDependencyArray(block: string): string | null {
+  const head = /^dependencies\s*=\s*\[/m.exec(block);
+  if (!head) return null;
+  let depth = 1;
+  let inStr = false;
+  const from = head.index + head[0].length;
+  for (let i = from; i < block.length; i++) {
+    const c = block[i];
+    if (inStr) {
+      if (c === '\\') i++;
+      else if (c === '"') inStr = false;
+    } else if (c === '"') inStr = true;
+    else if (c === '[') depth++;
+    else if (c === ']' && --depth === 0) return block.slice(from, i);
+  }
+  return block.slice(from);
+}
+
+function parseTomlLockfile(text: string, ecosystem: 'cargo' | 'uv'): { projectName: string; packages: RawPkg[]; rootDeps: string[] } {
+  const blocks = text.replace(/\r\n/g, '\n').split(/^\[\[package\]\]/m).slice(1);
+  const rawList: RawPkg[] = [];
+  const refsById = new Map<RawPkg, DepRef[]>();
+  let rootPkgName = ecosystem === 'cargo' ? 'cargo-workspace' : 'uv-workspace';
+  let rootRefs: DepRef[] | null = null;
+  const locals: { pkg: RawPkg; isDot: boolean }[] = [];
+
+  for (const rawBlock of blocks) {
+    // Only the [[package]] table itself; [package.metadata] etc. follow it.
+    const sub = /^\[[^\[]/m.exec(rawBlock);
+    const block = sub ? rawBlock.slice(0, sub.index) : rawBlock;
     const nameMatch = /^name\s*=\s*"([^"]+)"/m.exec(block);
     const verMatch = /^version\s*=\s*"([^"]+)"/m.exec(block);
     if (!nameMatch || !verMatch) continue;
     const name = nameMatch[1];
     const version = verMatch[1];
-    const hasSource = /^source\s*=/m.test(block);
+    const sourceLine = /^source\s*=\s*(.*)$/m.exec(block)?.[1] ?? null;
     const licMatch = /^license\s*=\s*"([^"]+)"/m.exec(block);
 
-    const depNames: string[] = [];
-    const depsBlock = /dependencies\s*=\s*\[([\s\S]*?)\]/m.exec(block);
-    if (depsBlock) {
+    const refs: DepRef[] = [];
+    const depsBody = extractDependencyArray(block);
+    if (depsBody) {
       if (ecosystem === 'cargo') {
-        for (const m of depsBlock[1].matchAll(/"([^"\s]+)/g)) {
-          depNames.push(m[1]);
+        // "name", "name version" or "name version (source)"
+        for (const m of depsBody.matchAll(/"([^"\s]+)(?:\s+([^"\s(]+))?[^"]*"/g)) {
+          refs.push({ name: m[1], version: m[2] });
         }
       } else {
-        for (const m of depsBlock[1].matchAll(/name\s*=\s*"([^"]+)"/g)) {
-          depNames.push(m[1]);
+        for (const m of depsBody.matchAll(/\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}/g)) {
+          const n = /(?:^|[\s,])name\s*=\s*"([^"]+)"/.exec(m[1]);
+          if (!n) continue;
+          const v = /(?:^|[\s,])version\s*=\s*"([^"]+)"/.exec(m[1]);
+          refs.push({ name: n[1], version: v?.[1] });
         }
       }
     }
 
-    if (!hasSource && depNames.length > 0 && rawList.length === 0) {
-      rootPkgName = name;
-      rootDeps = depNames;
-      continue;
-    }
-
-    rawList.push({
+    const pkg: RawPkg = {
       id: `${name}@${version}`,
       name,
       version,
       direct: false,
       license: licMatch?.[1] ?? LICENSE_NOT_RECORDED,
       hasInstallScript: /^build\s*=|sdist\s*=/.test(block) && name.endsWith('-sys'),
-      depNames,
-    });
+      depNames: [...new Set(refs.map((r) => r.name))],
+    };
+    // Workspace crates have no source; uv marks project members as virtual or editable.
+    if (sourceLine === null || (ecosystem === 'uv' && /^\{\s*(virtual|editable)\s*=/.test(sourceLine))) {
+      locals.push({ pkg, isDot: sourceLine !== null && /^\{\s*(virtual|editable)\s*=\s*"\.\/?"\s*\}/.test(sourceLine) });
+    }
+    refsById.set(pkg, refs);
+    rawList.push(pkg);
   }
 
-  // Fallback root heuristics if no explicit local workspace [[package]] block
-  if (rootDeps.length === 0) {
-    const referenced = new Set<string>();
-    for (const p of rawList) for (const d of p.depNames) referenced.add(d);
-    rootDeps = rawList.filter((p) => !referenced.has(p.name)).map((p) => p.name);
+  // The project itself: uv's member at ".", else the only local package.
+  const root = locals.find((l) => l.isDot) ?? (locals.length === 1 && refsById.get(locals[0].pkg)!.length > 0 ? locals[0] : null);
+  if (root) {
+    rootPkgName = root.pkg.name;
+    rootRefs = refsById.get(root.pkg)!;
+    refsById.delete(root.pkg);
+    rawList.splice(rawList.indexOf(root.pkg), 1);
   }
-  const directSet = new Set(rootDeps);
-  for (const p of rawList) p.direct = directSet.has(p.name);
+  const localMembers = locals.filter((l) => l !== root).map((l) => l.pkg.id);
+
+  const byName = new Map<string, RawPkg[]>();
+  for (const p of rawList) {
+    const list = byName.get(p.name) ?? [];
+    list.push(p);
+    byName.set(p.name, list);
+  }
+  // A versioned reference names one exact package; an unversioned one is unambiguous by construction.
+  const resolveRef = (r: DepRef): string | undefined => {
+    const candidates = byName.get(r.name);
+    if (!candidates) return undefined;
+    if (r.version) return (candidates.find((c) => c.version === r.version) ?? candidates[0]).id;
+    return candidates[0].id;
+  };
+  for (const [pkg, refs] of refsById) {
+    pkg.depIds = [...new Set(refs.map(resolveRef).filter((id): id is string => Boolean(id)))];
+  }
+
+  let directIds: Set<string>;
+  if (rootRefs) {
+    directIds = new Set([...rootRefs.map(resolveRef).filter((id): id is string => Boolean(id)), ...localMembers]);
+  } else {
+    // Fallback root heuristics if no explicit local workspace [[package]] block
+    const referenced = new Set<string>();
+    for (const p of rawList) for (const d of p.depIds ?? []) referenced.add(d);
+    directIds = new Set(rawList.filter((p) => !referenced.has(p.id)).map((p) => p.id));
+  }
+  for (const p of rawList) p.direct = directIds.has(p.id);
+  const rootDeps = [...new Set(rawList.filter((p) => p.direct).map((p) => p.name))];
 
   return { projectName: rootPkgName, packages: rawList, rootDeps };
 }

@@ -87,8 +87,22 @@ export function App() {
   const simMapRef = useRef<Map<string, SimPos>>(new Map());
   const dragRef = useRef<{ mode: 'pan' | 'node'; id?: string; sx: number; sy: number; ox: number; oy: number } | null>(null);
 
-  const loadRawLockfile = (text: string, filename: string, key: SampleKey) => {
-    const next = analyzeLockfile(text, filename);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  /** Returns false (and keeps the current graph) when the text is not a readable lockfile. */
+  const loadRawLockfile = (text: string, filename: string, key: SampleKey): boolean => {
+    let next: DepGraph;
+    try {
+      next = analyzeLockfile(text, filename);
+    } catch (err) {
+      setLoadError(`Could not read ${filename || 'pasted lockfile'}: ${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    }
+    if (next.nodes.length === 0) {
+      setLoadError(`No packages found in ${filename || 'pasted lockfile'}. Expected package-lock.json, pnpm-lock.yaml, Cargo.lock or uv.lock.`);
+      return false;
+    }
+    setLoadError(null);
     setSampleKey(key);
     setGraph(next);
     setRemovedRoots(new Set());
@@ -96,6 +110,7 @@ export function App() {
       [...next.nodes].sort((a, b) => b.riskScore - a.riskScore)[0]?.id ?? next.nodes[0]?.id ?? null;
     setSelectedId(defaultTarget);
     setCam({ x: 0, y: 0, zoom: 1 });
+    return true;
   };
 
   useEffect(() => {
@@ -666,16 +681,22 @@ export function App() {
             <button
               type="button"
               onClick={() => {
-                if (pasteText.trim()) {
-                  loadRawLockfile(pasteText, '', 'custom');
-                  setPasteOpen(false);
-                }
+                if (pasteText.trim() && loadRawLockfile(pasteText, '', 'custom')) setPasteOpen(false);
               }}
               className="rounded bg-amber-500 px-3 py-1 text-xs font-semibold text-slate-950"
             >
               Analyze Lockfile
             </button>
           </div>
+        </div>
+      )}
+
+      {loadError && (
+        <div role="alert" className="flex items-center justify-between gap-3 border-b border-rose-900 bg-rose-950/60 px-4 py-2 font-mono text-xs text-rose-200">
+          <span>{loadError}</span>
+          <button type="button" onClick={() => setLoadError(null)} className="rounded border border-rose-800 px-2 py-0.5">
+            Dismiss
+          </button>
         </div>
       )}
 
