@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0 - 2026-12-22
+
+### Changed
+- Cargo workspaces with several local crates: "direct" used the fallback rule (crates nothing else depends on), so crates the members use but other crates also pull in (serde, thiserror, the members' own internal crates) were not direct. Each local crate is now a workspace member, and direct = the members plus what each member lists in its own lockfile `dependencies`, at the exact locked version. A local crate that a registry or git crate depends on is recognised as a `[patch]` override and is not a member. Real rea lockfile (17 members, 783 crates): 4 -> 86 direct crates, equal to the union of the members' `Cargo.toml` dependency tables; `wgpu-hal` (patched from `vendor/`) stays transitive. The workspace is named after its only top-level member when there is one.
+- SKILL.md listed URL-hash sharing and a Cmd/Ctrl+K palette that the app does not have; it now lists what the app does.
+
 ## 0.2.0 - 2026-12-22
 
 ### Fixed

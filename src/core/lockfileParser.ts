@@ -472,7 +472,7 @@ function parseTomlLockfile(text: string, ecosystem: 'cargo' | 'uv'): { projectNa
     refsById.delete(root.pkg);
     rawList.splice(rawList.indexOf(root.pkg), 1);
   }
-  const localMembers = locals.filter((l) => l !== root).map((l) => l.pkg.id);
+  const localIds = new Set(locals.map((l) => l.pkg.id));
 
   const byName = new Map<string, RawPkg[]>();
   for (const p of rawList) {
@@ -491,11 +491,33 @@ function parseTomlLockfile(text: string, ecosystem: 'cargo' | 'uv'): { projectNa
     pkg.depIds = [...new Set(refs.map(resolveRef).filter((id): id is string => Boolean(id)))];
   }
 
+  // Workspace members are the local packages (no source). A local package that a registry or git
+  // package depends on is a `[patch]` override of a third-party crate, not a member.
+  const patched = new Set<string>();
+  for (const p of rawList) {
+    if (localIds.has(p.id)) continue;
+    for (const d of p.depIds ?? []) if (localIds.has(d)) patched.add(d);
+  }
+  const members = locals.filter((l) => l !== root && !patched.has(l.pkg.id)).map((l) => l.pkg);
+
   let directIds: Set<string>;
-  if (rootRefs) {
-    directIds = new Set([...rootRefs.map(resolveRef).filter((id): id is string => Boolean(id)), ...localMembers]);
+  if (rootRefs || members.length > 0) {
+    // Direct = what the root and every workspace member list in their own dependencies, plus the members.
+    directIds = new Set([...(rootRefs ?? []).map(resolveRef).filter((id): id is string => Boolean(id))]);
+    for (const m of members) {
+      directIds.add(m.id);
+      for (const d of m.depIds ?? []) directIds.add(d);
+    }
+    if (!root && members.length > 1) {
+      // Name the workspace after its only top-level member (one no other member depends on), if there is one.
+      const usedByMember = new Set(members.flatMap((m) => m.depIds ?? []));
+      const tops = members.filter((m) => !usedByMember.has(m.id));
+      if (tops.length === 1) rootPkgName = tops[0].name;
+    } else if (!root && members.length === 1) {
+      rootPkgName = members[0].name;
+    }
   } else {
-    // Fallback root heuristics if no explicit local workspace [[package]] block
+    // No local package at all (a hand-trimmed lockfile): fall back to packages nothing depends on.
     const referenced = new Set<string>();
     for (const p of rawList) for (const d of p.depIds ?? []) referenced.add(d);
     directIds = new Set(rawList.filter((p) => !referenced.has(p.id)).map((p) => p.id));

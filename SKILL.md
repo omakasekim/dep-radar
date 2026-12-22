@@ -30,6 +30,6 @@ Invoke `dep-radar` whenever the user wants to analyze, debug, simulate, or visua
    ```
    Analyze local npm/pnpm lockfiles for dependency weight, duplicate overrides, license compliance, and CycloneDX/SPDX SBOM export.
 2. **Interactive Visual Inspection:**
-   Direct the user to the zero-backend browser workbench at https://omakasekim.github.io/dep-radar/ (supports URL-hash state sharing, built-in realistic presets, `Cmd/Ctrl + K` command palette, and JSON/Markdown/config exports).
+   Direct the user to the zero-backend browser workbench at https://omakasekim.github.io/dep-radar/ (built-in sample lockfiles, paste/drop of your own lockfile, and Markdown and SBOM exports).
 3. **Structured Output:**
    Summarize concrete findings, diagnostics, and copy-pasteable remediation commands concisely so the user can act immediately without manual guesswork.

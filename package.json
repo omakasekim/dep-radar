@@ -1,6 +1,6 @@
 {
   "name": "dep-radar",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Zero-backend lockfile blast-radius explorer, transitive weight gravity graph, license & capability risk analyzer for npm, pnpm, Cargo, and uv.",
   "type": "module",
   "bin": {
