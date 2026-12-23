@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 - 2026-12-24
 
 ### Fixed
 - `pnpm-lock.yaml`: dependencies on a package locked at several versions went to whichever copy came first. On a real 1,668-package lockfile 608 of 3,393 edges were wrong; now all match an independent YAML parser. Direct packages are now one exact version, `optionalDependencies` and aliases are read, git URLs no longer break names, and pnpm 11's extra document about pnpm itself is skipped.
