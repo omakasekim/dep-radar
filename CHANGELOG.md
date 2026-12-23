@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- `pnpm-lock.yaml`: dependencies on a package locked at several versions went to whichever copy came first. On a real 1,668-package lockfile 608 of 3,393 edges were wrong; now all match an independent YAML parser. Direct packages are now one exact version, `optionalDependencies` and aliases are read, git URLs no longer break names, and pnpm 11's extra document about pnpm itself is skipped.
+- `pnpm-lock.yaml` of pnpm 8 single projects had no direct packages, and pnpm 7 lockfiles had no packages at all.
+- `package-lock.json`: workspace packages and their dependencies were not direct, private workspace packages without a version were dropped, aliased dependencies were not direct, and required peers had no edge.
+- `package-lock.json` v1: every hoisted package counted as direct, nested copies were linked wrongly, and one version installed in two places counted as a duplicate.
+- `uv.lock`: dev groups and extras were ignored.
+- A package more than seven levels deep was shown as a "top-level direct dependency". Packages no direct dependency leads to had an invented depth of 2, and "Simulate Remove" counted them as removed.
+- Licenses: `LicenseRef-Limited` counted as MIT; plain `GPL`, GPL-1.0, MPL-1.1, BlueOak, Python, Unicode, Boost and CC-BY were unknown.
+- Capability guesses matched parts of words (`globals` as `glob`, `bcryptjs` as `bcrypt`).
+- Lockfile diff compared only the first copy of each package and missed install scripts gained in an upgrade.
+- `overrides` could pick a prerelease over its release, and forced one version across incompatible majors.
+- CLI: without a path it reported on sample data as if it were your project; unreadable files ended in a stack trace; unknown options were ignored; package names could send control sequences to the terminal.
+- The "SBOM" export was a private format; it is now CycloneDX 1.5.
+- A deeply nested license expression could freeze the page.
+
+### Added
+- CLI: finds the lockfile in the current folder, `--diff`, `--sbom`, `--help`, samples for all four formats.
+- Web: compare the loaded lockfile with your own older one.
+- Reports say when a lockfile format does not record install scripts instead of showing 0.
+
 ## 0.3.0 - 2026-12-22
 
 ### Changed

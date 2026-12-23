@@ -5,43 +5,48 @@ export type LicensePolicyMode = 'strict-permissive' | 'allow-weak-copyleft' | 'o
 export interface LockfileDiffReport {
   added: DepNode[];
   removed: DepNode[];
+  /** Versions that replaced others, in either direction. */
   upgraded: Array<{ name: string; beforeVersion: string; afterVersion: string; riskDelta: number }>;
   newScriptPackages: DepNode[];
   netRiskDelta: number;
 }
 
 export function diffLockfiles(before: DepGraph, after: DepGraph): LockfileDiffReport {
-  const beforeByName = new Map<string, DepNode>();
-  for (const n of before.nodes) {
-    if (!beforeByName.has(n.name)) beforeByName.set(n.name, n);
-  }
-  const afterByName = new Map<string, DepNode>();
-  for (const n of after.nodes) {
-    if (!afterByName.has(n.name)) afterByName.set(n.name, n);
-  }
+  const group = (g: DepGraph) => {
+    const byName = new Map<string, DepNode[]>();
+    for (const n of g.nodes) {
+      const list = byName.get(n.name);
+      if (list) list.push(n);
+      else byName.set(n.name, [n]);
+    }
+    return byName;
+  };
+  const beforeByName = group(before);
+  const afterByName = group(after);
+  const maxRisk = (nodes: DepNode[]) => nodes.reduce((m, n) => Math.max(m, n.riskScore), 0);
+  const versions = (nodes: DepNode[]) => nodes.map((n) => n.version).join(', ');
 
   const added: DepNode[] = [];
   const removed: DepNode[] = [];
   const upgraded: LockfileDiffReport['upgraded'] = [];
 
-  for (const [name, an] of afterByName) {
-    const bn = beforeByName.get(name);
-    if (!bn) {
-      added.push(an);
-    } else if (bn.version !== an.version) {
-      upgraded.push({
-        name,
-        beforeVersion: bn.version,
-        afterVersion: an.version,
-        riskDelta: an.riskScore - bn.riskScore,
-      });
+  // A package can be locked at several versions: compare the sets, not just the first copy.
+  for (const name of new Set([...afterByName.keys(), ...beforeByName.keys()])) {
+    const bs = beforeByName.get(name) ?? [];
+    const as = afterByName.get(name) ?? [];
+    const gone = bs.filter((b) => !as.some((a) => a.version === b.version));
+    const come = as.filter((a) => !bs.some((b) => b.version === a.version));
+    if (gone.length > 0 && come.length > 0) {
+      upgraded.push({ name, beforeVersion: versions(gone), afterVersion: versions(come), riskDelta: maxRisk(come) - maxRisk(gone) });
+    } else {
+      added.push(...come);
+      removed.push(...gone);
     }
   }
-  for (const [name, bn] of beforeByName) {
-    if (!afterByName.has(name)) removed.push(bn);
-  }
 
-  const newScriptPackages = added.filter((n) => n.capabilities.includes('install-script'));
+  // Also packages that had no install script before and gained one in an upgrade.
+  const hasScript = (n: DepNode) => n.capabilities.includes('install-script');
+  const newScriptPackages = after.nodes.filter((n) => hasScript(n) && !(beforeByName.get(n.name) ?? []).some(hasScript));
   const beforeRisk = before.nodes.reduce((a, n) => a + n.riskScore, 0);
   const afterRisk = after.nodes.reduce((a, n) => a + n.riskScore, 0);
 
@@ -62,19 +67,32 @@ export function evaluateLicensePolicy(graph: DepGraph, policy: LicensePolicyMode
   return graph.nodes.filter((n) => n.licenseTier !== 'permissive');
 }
 
+/** Versions a caret range treats as compatible share this key: the major, or the minor below 1.0. */
+function compatKey(version: string): string {
+  const [major, minor, patch] = version.split(/[.+-]/);
+  return major !== '0' ? major : minor !== '0' ? `0.${minor}` : `0.0.${patch}`;
+}
+
+/** Semver precedence: numeric parts, then a release above its own prereleases. */
+function compareVersions(a: string, b: string): number {
+  const [coreA, preA] = a.split('+')[0].split(/-(.*)/s);
+  const [coreB, preB] = b.split('+')[0].split(/-(.*)/s);
+  const core = coreA.localeCompare(coreB, 'en', { numeric: true });
+  if (core !== 0 || preA === preB) return core;
+  if (preA === undefined) return 1;
+  return preB === undefined ? -1 : preA.localeCompare(preB, 'en', { numeric: true });
+}
+
+/**
+ * `overrides` for duplicated packages whose versions are all semver-compatible.
+ * Packages locked at incompatible versions are left out: forcing one would break the other's users.
+ */
 export function generateDedupeOverrides(graph: DepGraph): Record<string, string> {
   const versionsByName = new Map<string, string[]>();
-  for (const n of graph.nodes) {
-    const arr = versionsByName.get(n.name) ?? [];
-    if (!arr.includes(n.version)) arr.push(n.version);
-    versionsByName.set(n.name, arr);
-  }
+  for (const n of graph.nodes) versionsByName.set(n.name, [...(versionsByName.get(n.name) ?? []), n.version]);
   const overrides: Record<string, string> = {};
   for (const [name, versions] of versionsByName) {
-    if (versions.length > 1) {
-      const sorted = [...versions].sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
-      overrides[name] = sorted[0];
-    }
+    if (versions.length > 1 && new Set(versions.map(compatKey)).size === 1) overrides[name] = versions.sort(compareVersions).pop()!;
   }
   return overrides;
 }

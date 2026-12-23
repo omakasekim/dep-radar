@@ -7,6 +7,7 @@ export interface DepNode {
   name: string;
   version: string;
   direct: boolean;
+  /** Steps from the nearest direct dependency (which is 1); 0 when no direct dependency leads here. */
   depth: number;
   transitiveCount: number;
   dependentCount: number;
@@ -37,6 +38,8 @@ export interface DepGraph {
     maxDepth: number;
     duplicatePackages: number;
     scriptCount: number;
+    /** False when this lockfile format does not say which packages run install scripts. */
+    scriptsRecorded: boolean;
     highRiskCount: number;
     copyleftCount: number;
   };

@@ -12,4 +12,4 @@ if (!existsSync(entry)) {
 }
 
 const { runCli } = await import(pathToFileURL(entry).href);
-await runCli(process.argv.slice(2));
+process.exitCode = runCli(process.argv.slice(2));

@@ -19,7 +19,8 @@ import {
   Trash2,
   Undo2,
 } from 'lucide-react';
-import { analyzeLockfile, computeBlastRadius } from './core/lockfileParser.ts';
+import { analyzeLockfile, computeBlastRadius, findPruned } from './core/lockfileParser.ts';
+import { toCycloneDx } from './core/sbom.ts';
 import {
   diffLockfiles,
   evaluateLicensePolicy,
@@ -77,11 +78,14 @@ export function App() {
 
   const policyViolations = useMemo(() => evaluateLicensePolicy(graph, licensePolicy), [graph, licensePolicy]);
   const dedupeOverrides = useMemo(() => generateDedupeOverrides(graph), [graph]);
+  /** Lockfile the current graph is compared with; null shows the built-in example. */
+  const [base, setBase] = useState<{ name: string; graph: DepGraph } | null>(null);
   const prDiffReport = useMemo(() => {
+    if (base) return diffLockfiles(base.graph, graph);
     const beforeG = analyzeLockfile(SAMPLE_PACKAGE_LOCK, 'package-lock.json');
     const afterG = analyzeLockfile(SAMPLE_UPGRADED_PACKAGE_LOCK, 'package-lock.json');
     return diffLockfiles(beforeG, afterG);
-  }, []);
+  }, [base, graph]);
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const simMapRef = useRef<Map<string, SimPos>>(new Map());
@@ -89,20 +93,27 @@ export function App() {
 
   const [loadError, setLoadError] = useState<string | null>(null);
 
-  /** Returns false (and keeps the current graph) when the text is not a readable lockfile. */
-  const loadRawLockfile = (text: string, filename: string, key: SampleKey): boolean => {
+  /** Null (with an error banner) when the text is not a readable lockfile. */
+  const parseOrExplain = (text: string, filename: string): DepGraph | null => {
     let next: DepGraph;
     try {
       next = analyzeLockfile(text, filename);
     } catch (err) {
       setLoadError(`Could not read ${filename || 'pasted lockfile'}: ${err instanceof Error ? err.message : String(err)}`);
-      return false;
+      return null;
     }
     if (next.nodes.length === 0) {
       setLoadError(`No packages found in ${filename || 'pasted lockfile'}. Expected package-lock.json, pnpm-lock.yaml, Cargo.lock or uv.lock.`);
-      return false;
+      return null;
     }
     setLoadError(null);
+    return next;
+  };
+
+  /** Returns false (and keeps the current graph) when the text is not a readable lockfile. */
+  const loadRawLockfile = (text: string, filename: string, key: SampleKey): boolean => {
+    const next = parseOrExplain(text, filename);
+    if (!next) return false;
     setSampleKey(key);
     setGraph(next);
     setRemovedRoots(new Set());
@@ -163,28 +174,10 @@ export function App() {
   const selectedNode = selectedId ? byId.get(selectedId) ?? null : null;
 
   // Compute simulated pruned node set when user activates "What-If Remove"
-  const prunedIds = useMemo(() => {
-    if (removedRoots.size === 0) return new Set<string>();
-    const reachable = new Set<string>();
-    const queue = graph.nodes.filter((n) => n.direct && !removedRoots.has(n.id)).map((n) => n.id);
-    for (const id of queue) reachable.add(id);
-    while (queue.length > 0) {
-      const cur = queue.shift()!;
-      const node = byId.get(cur);
-      if (!node) continue;
-      for (const dep of node.dependencies) {
-        if (!removedRoots.has(dep) && !reachable.has(dep)) {
-          reachable.add(dep);
-          queue.push(dep);
-        }
-      }
-    }
-    const pruned = new Set<string>();
-    for (const n of graph.nodes) {
-      if (!reachable.has(n.id)) pruned.add(n.id);
-    }
-    return pruned;
-  }, [graph.nodes, removedRoots, byId]);
+  const prunedIds = useMemo(
+    () => (removedRoots.size === 0 ? new Set<string>() : findPruned(graph, removedRoots)),
+    [graph, removedRoots],
+  );
 
   const prunedRiskSaved = useMemo(
     () => graph.nodes.filter((n) => prunedIds.has(n.id)).reduce((s, n) => s + n.riskScore, 0),
@@ -418,16 +411,18 @@ export function App() {
   };
 
   const exportMarkdownSummary = () => {
+    // Names come from an untrusted file: keep each one on its line and inside its code span.
+    const code = (t: string) => `\`${t.replace(/[\u0000-\u001f\u007f-\u009f`]/g, '?')}\``;
     const lines = [
-      `# Dependency Radar Report (${graph.projectName} · ${graph.ecosystem})`,
+      `# Dependency Radar Report (${code(graph.projectName)} · ${graph.ecosystem})`,
       `- Packages: ${graph.stats.totalPackages} (${graph.stats.directCount} direct, max depth ${graph.stats.maxDepth})`,
-      `- Install scripts: ${graph.stats.scriptCount} | Duplicate versions: ${graph.stats.duplicatePackages} | Copyleft: ${graph.stats.copyleftCount}`,
+      `- Install scripts: ${graph.stats.scriptsRecorded ? graph.stats.scriptCount : 'not recorded in this lockfile'} | Duplicate versions: ${graph.stats.duplicatePackages} | Copyleft: ${graph.stats.copyleftCount}`,
       '',
       '## Highest Risk Nodes',
       ...[...graph.nodes]
         .sort((a, b) => b.riskScore - a.riskScore)
         .slice(0, 10)
-        .map((n) => `- \`${n.id}\`: risk=${n.riskScore}, subtree=${n.transitiveCount}, license=${n.license}, caps=[${n.capabilities.join(', ')}]`),
+        .map((n) => `- ${code(n.id)}: risk=${n.riskScore}, subtree=${n.transitiveCount}, license=${code(n.license)}, caps=[${n.capabilities.join(', ')}]`),
     ].join('\n');
     const blob = new Blob([lines], { type: 'text/markdown' });
     const a = document.createElement('a');
@@ -438,28 +433,10 @@ export function App() {
   };
 
   const exportJsonSbom = () => {
-    const sbom = {
-      bomFormat: 'dep-radar-sbom',
-      generatedAt: new Date().toISOString(),
-      project: graph.projectName,
-      ecosystem: graph.ecosystem,
-      stats: graph.stats,
-      components: graph.nodes.map((n) => ({
-        id: n.id,
-        name: n.name,
-        version: n.version,
-        direct: n.direct,
-        depth: n.depth,
-        license: n.license,
-        licenseTier: n.licenseTier,
-        capabilities: n.capabilities,
-        riskScore: n.riskScore,
-      })),
-    };
-    const blob = new Blob([JSON.stringify(sbom, null, 2)], { type: 'application/json' });
+    const blob = new Blob([JSON.stringify(toCycloneDx(graph), null, 2)], { type: 'application/json' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = `dep-radar-${graph.projectName}.sbom.json`;
+    a.download = `dep-radar-${graph.projectName}.cdx.json`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 4000);
   };
@@ -495,7 +472,7 @@ export function App() {
             </div>
             <p className="text-[11px] text-slate-400">
               {graph.stats.totalPackages} pkgs · max depth {graph.stats.maxDepth} ·{' '}
-              <span className="text-amber-300">{graph.stats.scriptCount} scripts</span> ·{' '}
+              <span className="text-amber-300">{graph.stats.scriptsRecorded ? graph.stats.scriptCount : '?'} scripts</span> ·{' '}
               <span className="text-rose-300">{graph.stats.duplicatePackages} duplicates</span>
             </p>
           </div>
@@ -564,6 +541,7 @@ export function App() {
               className="hidden"
               onChange={async (e) => {
                 const f = e.target.files?.[0];
+                e.target.value = '';
                 if (f) loadRawLockfile(await f.text(), f.name, 'custom');
               }}
             />
@@ -601,7 +579,7 @@ export function App() {
               { k: 'all', label: `All (${graph.nodes.length})` },
               { k: 'direct', label: `Direct (${graph.stats.directCount})` },
               { k: 'duplicates', label: `Duplicates (${graph.stats.duplicatePackages})` },
-              { k: 'scripts', label: `Install Scripts (${graph.stats.scriptCount})` },
+              { k: 'scripts', label: `Install Scripts (${graph.stats.scriptsRecorded ? graph.stats.scriptCount : 'not recorded'})` },
               { k: 'copyleft', label: `Copyleft / Unknown` },
               { k: 'deep', label: `Depth ≥ 3` },
             ] as const
@@ -803,7 +781,7 @@ export function App() {
                 <div className="flex rounded-lg border border-slate-700 bg-[#0B0F17] p-0.5 text-[11px]">
                   {(
                     [
-                      { id: 'strict-permissive', label: 'Strict MIT/Apache' },
+                      { id: 'strict-permissive', label: 'Permissive only' },
                       { id: 'allow-weak-copyleft', label: 'Allow MPL/LGPL' },
                       { id: 'open', label: 'Open' },
                     ] as const
@@ -847,7 +825,7 @@ export function App() {
             <div className="rounded-xl border border-slate-800 bg-[#111827] p-4 space-y-2.5">
               <div className="flex items-center justify-between">
                 <h2 className="text-xs font-bold uppercase tracking-wider text-slate-200">
-                  Duplicate Version Consolidation (`package.json` overrides)
+                  Duplicate Version Consolidation
                 </h2>
                 <button
                   type="button"
@@ -865,9 +843,13 @@ export function App() {
                 </button>
               </div>
               <pre className="rounded-lg border border-slate-800 bg-[#0B0F17] p-3 font-mono text-xs text-emerald-200">
-                {Object.keys(dedupeOverrides).length > 0
-                  ? JSON.stringify({ overrides: dedupeOverrides }, null, 2)
-                  : '// Zero duplicate package versions detected!'}
+                {graph.ecosystem === 'cargo' || graph.ecosystem === 'uv'
+                  ? `// ${graph.duplicateNames.length} duplicated package(s). "overrides" exist for npm and pnpm only.`
+                  : Object.keys(dedupeOverrides).length > 0
+                    ? JSON.stringify({ overrides: dedupeOverrides }, null, 2)
+                    : graph.duplicateNames.length > 0
+                      ? `// ${graph.duplicateNames.length} duplicated package(s), all at incompatible versions: an override would break one side.`
+                      : '// No duplicate package versions.'}
               </pre>
             </div>
 
@@ -875,12 +857,27 @@ export function App() {
             <div className="rounded-xl border border-slate-800 bg-[#111827] p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="text-xs font-bold uppercase tracking-wider text-slate-200">
-                  Lockfile PR Diff Preview (`chronos-web-stack` v1 → v2 Upgrade)
+                  Lockfile Diff: {base ? `${base.name} → ${graph.projectName} (loaded lockfile)` : 'built-in example'}
                 </h2>
+                <label className="cursor-pointer rounded border border-slate-700 bg-[#0B0F17] px-2.5 py-1 text-[11px] text-slate-200 hover:border-sky-500">
+                  Compare the loaded lockfile with an older one…
+                  <input
+                    type="file"
+                    data-testid="base-lockfile"
+                    accept=".json,.yaml,.yml,.lock"
+                    className="hidden"
+                    onChange={async (e) => {
+                      const f = e.target.files?.[0];
+                      e.target.value = '';
+                      const g = f && parseOrExplain(await f.text(), f.name);
+                      if (f && g) setBase({ name: f.name, graph: g });
+                    }}
+                  />
+                </label>
                 <div className="flex gap-2 font-mono text-[11px]">
                   <span className="text-emerald-300">+{prDiffReport.added.length} added</span>
                   <span className="text-rose-300">-{prDiffReport.removed.length} removed</span>
-                  <span className="text-sky-300">{prDiffReport.upgraded.length} upgraded</span>
+                  <span className="text-sky-300">{prDiffReport.upgraded.length} changed</span>
                   <span className="text-amber-300">{prDiffReport.newScriptPackages.length} new script(s)</span>
                 </div>
               </div>
@@ -890,9 +887,15 @@ export function App() {
                     + {n.id} ({n.license}) {n.capabilities.length ? `[${n.capabilities.join(', ')}]` : ''}
                   </div>
                 ))}
+                {prDiffReport.removed.map((n) => (
+                  <div key={n.id} className="rounded-lg border border-slate-700 bg-slate-800/40 p-2.5 text-slate-300">
+                    - {n.id}
+                  </div>
+                ))}
                 {prDiffReport.upgraded.map((u) => (
                   <div key={u.name} className="rounded-lg border border-sky-500/35 bg-sky-500/10 p-2.5 text-sky-200">
-                    ↑ {u.name}: {u.beforeVersion} → {u.afterVersion}
+                    {u.name}: {u.beforeVersion} → {u.afterVersion}
+                    {prDiffReport.newScriptPackages.some((n) => n.name === u.name) && <strong className="ml-2 text-amber-300">new install script</strong>}
                   </div>
                 ))}
               </div>
@@ -921,7 +924,10 @@ export function App() {
 
               {/* Capability Surface Matrix */}
               <div className="rounded-xl border border-slate-800 bg-[#111827] p-4">
-                <h2 className="text-xs font-bold uppercase tracking-wider text-slate-200">Detected Capability Flags</h2>
+                <h2 className="text-xs font-bold uppercase tracking-wider text-slate-200">Capability Flags</h2>
+                <p className="text-[11px] text-slate-400">
+                  Install scripts come from the lockfile{graph.stats.scriptsRecorded ? '' : ' (this format does not record them)'}; the other flags are guessed from package names.
+                </p>
                 <div className="mt-3 space-y-2">
                   {(Object.entries(analytics.caps) as Array<[CapabilityFlag, number]>).map(([cap, count]) => (
                     <div key={cap} className="flex items-center gap-3 text-xs">
@@ -1005,7 +1011,7 @@ export function App() {
               <div className="space-y-2.5 rounded-xl border border-slate-800 bg-[#0B0F17] p-4">
                 <div className="flex items-center justify-between gap-2">
                   <span className="rounded bg-slate-800 px-2 py-0.5 font-mono text-[10px] text-amber-300">
-                    {selectedNode.direct ? 'DIRECT DEP' : `DEPTH ${selectedNode.depth}`}
+                    {selectedNode.direct ? 'DIRECT DEP' : selectedNode.depth === 0 ? 'NOT REACHED' : `DEPTH ${selectedNode.depth}`}
                   </span>
                   <span className="font-mono text-xs font-bold text-rose-300">
                     Risk {selectedNode.riskScore}/100
@@ -1069,7 +1075,7 @@ export function App() {
                   <span>Why Is This Here? (Upstream Chains)</span>
                 </div>
                 {blast.rootPaths.length === 0 ? (
-                  <p className="text-xs text-slate-400">Top-level direct dependency.</p>
+                  <p className="text-xs text-slate-400">No path from a direct dependency in this lockfile.</p>
                 ) : (
                   <div className="space-y-2">
                     {blast.rootPaths.map((chain, i) => (
