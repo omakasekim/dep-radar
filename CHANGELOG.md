@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.1 - 2027-01-02
+
+### Fixed
+- `pnpm-lock.yaml`: packages with many peers, whose key is longer than 1,024 characters, appeared as an extra package named `? name@version` and lost all their dependencies.
+- `uv.lock`: a project that computes its version at build time has no version in the lockfile and was dropped. The report then had no project name, the workspace member was missing, and packages it asks for could show as indirect.
+- `uv.lock`: packages taken from git run their build code when they are installed, and were not flagged.
+- `poetry.lock` and `pdm.lock` were read as `Cargo.lock` and gave a wrong report. They, `yarn.lock` and `bun.lock` are now refused by name.
+- The suggested `overrides` made `npm install` fail with `EOVERRIDE` when the project itself depends on the duplicated package. They now refer to the project's own range (`"chalk": "$chalk"`).
+- A lockfile without packages counted as unreadable, so the change that adds a project's first dependency could not be compared.
+- Comparing with an older lockfile that does not record install scripts called every install script new. The web page showed "0 new script(s)" when the newer lockfile does not record them.
+- `Cargo.lock`: with a `[[patch.unused]]` entry, the project's own crate could count as a third-party one.
+
 ## 0.4.0 - 2026-12-24
 
 ### Fixed
