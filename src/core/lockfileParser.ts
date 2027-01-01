@@ -24,6 +24,8 @@ interface ParsedLock {
   projectName: string;
   packages: RawPkg[];
   scriptsRecorded: boolean;
+  /** Names the project itself lists, as far as the lockfile tells them apart from those of its workspaces. */
+  rootDependencies?: string[];
 }
 
 /** Lockfiles without per-package license data must not be reported as any specific license. */
@@ -284,7 +286,9 @@ function parsePackageLockJson(text: string): ParsedLock {
     });
   }
   for (const p of rawList) p.direct = directIds.has(p.id);
-  return { projectName, packages: rawList, scriptsRecorded };
+  const root = packages.get('');
+  const rootDependencies = [root?.dependencies, root?.devDependencies, root?.optionalDependencies, root?.requiredPeers].flatMap((m) => Object.keys(m ?? {}));
+  return { projectName, packages: rawList, scriptsRecorded, rootDependencies };
 }
 
 /** Splits "key: value" at the colon that ends a YAML key; quotes around either side are dropped. */
@@ -324,7 +328,9 @@ function parsePnpmLockYaml(yaml: string): ParsedLock {
   let inDeps = false;
   let curDep = '';
 
-  for (const raw of text.replace(/^\uFEFF/, '').split(/\r?\n/)) {
+  // YAML writes a key of more than 1,024 characters, such as one with many peers, as "? key" and ": value" below it.
+  const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/).map((l) => l.replace(/^ {2}\? (.*\S)\s*$/, '  $1:').replace(/^ {2}: /, '    '));
+  for (const raw of lines) {
     const trimmed = raw.trim();
     if (!trimmed || trimmed.startsWith('#')) continue;
     const indent = raw.search(/\S/);
@@ -446,15 +452,17 @@ function parseTomlLockfile(text: string, ecosystem: 'cargo' | 'uv'): ParsedLock 
   const locals: { pkg: RawPkg; isDot: boolean }[] = [];
 
   for (const rawBlock of blocks) {
-    // Only the [[package]] table itself; [package.metadata] etc. follow it.
-    const sub = /^\[[^\[]/m.exec(rawBlock);
+    // Only the [[package]] table itself; [package.metadata], [[patch.unused]] etc. follow it.
+    const sub = /^\[/m.exec(rawBlock);
     const block = sub ? rawBlock.slice(0, sub.index) : rawBlock;
     const nameMatch = /^name\s*=\s*"([^"]+)"/m.exec(block);
     const verMatch = /^version\s*=\s*"([^"]+)"/m.exec(block);
-    if (!nameMatch || !verMatch) continue;
-    const name = nameMatch[1];
-    const version = verMatch[1];
     const sourceLine = /^source\s*=\s*(.*)$/m.exec(block)?.[1] ?? null;
+    // uv leaves the version out when the project computes it at build time.
+    const isUvLocal = ecosystem === 'uv' && /^\{\s*(virtual|editable|directory)\s*=/.test(sourceLine ?? '');
+    const version = verMatch?.[1] ?? (isUvLocal ? 'workspace' : undefined);
+    if (!nameMatch || !version) continue;
+    const name = nameMatch[1];
     const licMatch = /^license\s*=\s*"([^"]+)"/m.exec(block);
 
     const refs: DepRef[] = [];
@@ -480,8 +488,8 @@ function parseTomlLockfile(text: string, ecosystem: 'cargo' | 'uv'): ParsedLock 
       version,
       direct: false,
       license: licMatch?.[1] ?? LICENSE_NOT_RECORDED,
-      // A Python package without wheels runs its own build code when it is installed.
-      hasInstallScript: ecosystem === 'uv' && /^sdist\s*=/m.test(block) && !/^wheels\s*=/m.test(block),
+      // A Python package without wheels, or taken from git, runs its own build code when it is installed.
+      hasInstallScript: ecosystem === 'uv' && (/^sdist\s*=/m.test(block) || /^\{\s*git\s*=/.test(sourceLine ?? '')) && !/^wheels\s*=/m.test(block),
       depNames: [...new Set(refs.map((r) => r.name))],
       depIds: [],
     };
@@ -565,12 +573,25 @@ export function detectLockfileEcosystem(text: string, filename = ''): LockfileEc
   const trimmed = text.trim();
   if (trimmed.startsWith('{')) return 'npm';
   if (trimmed.includes('[[package]]')) {
-    return trimmed.includes('{ name =') ? 'uv' : 'cargo';
+    return trimmed.includes('{ name =') || /^requires-python\s*=/m.test(trimmed) ? 'uv' : 'cargo';
   }
   return 'pnpm';
 }
 
+const UNSUPPORTED: [name: string, looksLike: RegExp][] = [
+  ['yarn.lock', /^# yarn lockfile v\d|^__metadata:/m],
+  ['bun.lock', /^\s*\{\s*"lockfileVersion": \d+,(?:\s*"configVersion": \d+,)?\s*"workspaces":/],
+  // Keys of a [[package]] in Python lockfiles; Cargo.lock and uv.lock have none of them.
+  ['poetry.lock or pdm.lock', /^(?:python-versions|requires_python|content-hash|content_hash)\s*=/m],
+];
+
+/**
+ * Reads a lockfile. Throws when the text is not one of the four formats; a graph without nodes
+ * means a project that depends on nothing.
+ */
 export function analyzeLockfile(text: string, filename = ''): DepGraph {
+  const unsupported = UNSUPPORTED.find(([, looksLike]) => looksLike.test(text));
+  if (unsupported) throw new Error(`${unsupported[0]} is not supported; expected package-lock.json, pnpm-lock.yaml, Cargo.lock or uv.lock`);
   const ecosystem = detectLockfileEcosystem(text, filename);
   const parsed =
     ecosystem === 'npm'
@@ -578,6 +599,10 @@ export function analyzeLockfile(text: string, filename = ''): DepGraph {
       : ecosystem === 'pnpm'
         ? parsePnpmLockYaml(text)
         : parseTomlLockfile(text, ecosystem);
+
+  if (parsed.packages.length === 0 && !(ecosystem === 'npm' ? /"lockfileVersion"\s*:/ : ecosystem === 'pnpm' ? /^lockfileVersion:/m : /^version\s*=\s*\d/m).test(text)) {
+    throw new Error('no packages found; expected package-lock.json, pnpm-lock.yaml, Cargo.lock or uv.lock');
+  }
 
   // npm can install the same version in several places; it is one package here.
   const byId = new Map<string, RawPkg>();
@@ -702,6 +727,7 @@ export function analyzeLockfile(text: string, filename = ''): DepGraph {
     nodes,
     edges,
     duplicateNames,
+    rootDependencies: parsed.rootDependencies ?? [],
     stats: {
       totalPackages: nodes.length,
       directCount: nodes.filter((n) => n.direct).length,

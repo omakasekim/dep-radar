@@ -8,6 +8,8 @@ export interface LockfileDiffReport {
   /** Versions that replaced others, in either direction. */
   upgraded: Array<{ name: string; beforeVersion: string; afterVersion: string; riskDelta: number }>;
   newScriptPackages: DepNode[];
+  /** False when the older lockfile does not record scripts: only packages that are new altogether are listed then. */
+  scriptsComparable: boolean;
   netRiskDelta: number;
 }
 
@@ -46,7 +48,7 @@ export function diffLockfiles(before: DepGraph, after: DepGraph): LockfileDiffRe
 
   // Also packages that had no install script before and gained one in an upgrade.
   const hasScript = (n: DepNode) => n.capabilities.includes('install-script');
-  const newScriptPackages = after.nodes.filter((n) => hasScript(n) && !(beforeByName.get(n.name) ?? []).some(hasScript));
+  const newScriptPackages = after.nodes.filter((n) => hasScript(n) && !(beforeByName.get(n.name) ?? []).some((b) => hasScript(b) || !before.stats.scriptsRecorded));
   const beforeRisk = before.nodes.reduce((a, n) => a + n.riskScore, 0);
   const afterRisk = after.nodes.reduce((a, n) => a + n.riskScore, 0);
 
@@ -55,6 +57,7 @@ export function diffLockfiles(before: DepGraph, after: DepGraph): LockfileDiffRe
     removed,
     upgraded,
     newScriptPackages,
+    scriptsComparable: before.stats.scriptsRecorded || before.nodes.length === 0,
     netRiskDelta: afterRisk - beforeRisk,
   };
 }
@@ -85,14 +88,17 @@ function compareVersions(a: string, b: string): number {
 
 /**
  * `overrides` for duplicated packages whose versions are all semver-compatible.
+ * npm refuses an override that differs from the project's own dependency on the package, so there
+ * the override refers to that dependency ("$name").
  * Packages locked at incompatible versions are left out: forcing one would break the other's users.
  */
 export function generateDedupeOverrides(graph: DepGraph): Record<string, string> {
   const versionsByName = new Map<string, string[]>();
   for (const n of graph.nodes) versionsByName.set(n.name, [...(versionsByName.get(n.name) ?? []), n.version]);
   const overrides: Record<string, string> = {};
+  const own = new Set(graph.rootDependencies);
   for (const [name, versions] of versionsByName) {
-    if (versions.length > 1 && new Set(versions.map(compatKey)).size === 1) overrides[name] = versions.sort(compareVersions).pop()!;
+    if (versions.length > 1 && new Set(versions.map(compatKey)).size === 1) overrides[name] = own.has(name) ? `$${name}` : versions.sort(compareVersions).pop()!;
   }
   return overrides;
 }

@@ -94,7 +94,7 @@ export function App() {
   const [loadError, setLoadError] = useState<string | null>(null);
 
   /** Null (with an error banner) when the text is not a readable lockfile. */
-  const parseOrExplain = (text: string, filename: string): DepGraph | null => {
+  const parseOrExplain = (text: string, filename: string, mayBeEmpty = false): DepGraph | null => {
     let next: DepGraph;
     try {
       next = analyzeLockfile(text, filename);
@@ -102,8 +102,8 @@ export function App() {
       setLoadError(`Could not read ${filename || 'pasted lockfile'}: ${err instanceof Error ? err.message : String(err)}`);
       return null;
     }
-    if (next.nodes.length === 0) {
-      setLoadError(`No packages found in ${filename || 'pasted lockfile'}. Expected package-lock.json, pnpm-lock.yaml, Cargo.lock or uv.lock.`);
+    if (next.nodes.length === 0 && !mayBeEmpty) {
+      setLoadError(`${filename || 'The pasted lockfile'} lists no packages: this project depends on nothing.`);
       return null;
     }
     setLoadError(null);
@@ -869,7 +869,7 @@ export function App() {
                     onChange={async (e) => {
                       const f = e.target.files?.[0];
                       e.target.value = '';
-                      const g = f && parseOrExplain(await f.text(), f.name);
+                      const g = f && parseOrExplain(await f.text(), f.name, true);
                       if (f && g) setBase({ name: f.name, graph: g });
                     }}
                   />
@@ -878,7 +878,11 @@ export function App() {
                   <span className="text-emerald-300">+{prDiffReport.added.length} added</span>
                   <span className="text-rose-300">-{prDiffReport.removed.length} removed</span>
                   <span className="text-sky-300">{prDiffReport.upgraded.length} changed</span>
-                  <span className="text-amber-300">{prDiffReport.newScriptPackages.length} new script(s)</span>
+                  <span className="text-amber-300">
+                    {base && !graph.stats.scriptsRecorded
+                      ? 'install scripts not recorded'
+                      : `${prDiffReport.newScriptPackages.length} new script(s)${prDiffReport.scriptsComparable ? '' : ', added packages only'}`}
+                  </span>
                 </div>
               </div>
               <div className="grid gap-2 md:grid-cols-2 font-mono text-xs">

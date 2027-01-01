@@ -32,6 +32,8 @@ export interface DepGraph {
   nodes: DepNode[];
   edges: DepEdge[];
   duplicateNames: string[];
+  /** package-lock.json only: names that the project itself lists, without those of its workspaces. */
+  rootDependencies: string[];
   stats: {
     totalPackages: number;
     directCount: number;

@@ -33,14 +33,11 @@ function load(path: string): DepGraph {
   } catch (err) {
     throw new Error(existsSync(path) ? `Could not read ${path}: ${(err as Error).message}` : `Lockfile not found: ${path}`);
   }
-  let graph: DepGraph;
   try {
-    graph = analyzeLockfile(text, basename(path));
+    return analyzeLockfile(text, basename(path));
   } catch (err) {
     throw new Error(`Could not read ${path}: ${(err as Error).message}`);
   }
-  if (graph.nodes.length === 0) throw new Error(`No packages found in ${path}`);
-  return graph;
 }
 
 function printReport(graph: DepGraph, isSample: boolean) {
@@ -62,6 +59,7 @@ function printDiff(before: DepGraph, after: DepGraph) {
   for (const n of d.removed) print(`  - ${n.id}`);
   for (const u of d.upgraded) print(`  ~ ${u.name} ${u.beforeVersion} -> ${u.afterVersion}`);
   print(`new install scripts: ${after.stats.scriptsRecorded ? d.newScriptPackages.map((n) => n.id).join(', ') || 'none' : 'not recorded in this lockfile'}`);
+  if (after.stats.scriptsRecorded && !d.scriptsComparable) print('  (the older lockfile does not record them, so packages that were there before are not listed)');
 }
 
 /** Returns the exit code: 0 for a report, 2 for bad arguments or an unreadable lockfile. */
